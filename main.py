@@ -184,6 +184,14 @@ for ticker in tickers:
         df['Safe_Low'] = safe_low_series
         adr_20 = ((df['High'] / df['Safe_Low']) - 1).replace([np.inf, -np.inf], np.nan).rolling(window=20, min_periods=5).mean().iloc[-1] * 100
 
+        # 20-Day Kaufman Efficiency Ratio (0 to 1)
+        if d_bars >= 21:
+            er_dir = abs(df['Close'].iloc[-1] - df['Close'].iloc[-21])
+            er_vol = df['Close'].diff().abs().tail(20).sum()
+            er_20 = (er_dir / er_vol) if (pd.notna(er_vol) and er_vol > 0) else 0.0
+        else:
+            er_20 = np.nan
+
         avg_vol_20 = df['Volume'].rolling(window=20, min_periods=1).mean().iloc[-1]
         rvol_20 = (df['Volume'].iloc[-1] / avg_vol_20) if avg_vol_20 > 0 else np.nan
         daily_down_vols = df['Volume'].where(df['Close'] < df['Close'].shift(1), 0)
@@ -319,6 +327,8 @@ for ticker in tickers:
         c_rank = latest_classic_ranks.get(ticker, np.nan)
 
         tech_metrics[stock_sym] = {
+            "Close": round(close, 2) if pd.notna(close) else "",
+            "Efficiency_20D": round(er_20, 4) if pd.notna(er_20) else "",
             "Webster 3M RS": int(w_rank) if pd.notna(w_rank) else "",
             "Classic 12M RS": int(c_rank) if pd.notna(c_rank) else "",
             "RS Line % off 52W High": round(rs_off_high, 2) if pd.notna(rs_off_high) else "",
@@ -472,7 +482,7 @@ try:
     target_ws = spreadsheet.worksheet(TARGET_TAB_NAME)
     target_ws.clear()
 except Exception:
-    target_ws = spreadsheet.add_worksheet(title=TARGET_TAB_NAME, rows="2500", cols="80")
+    target_ws = spreadsheet.add_worksheet(title=TARGET_TAB_NAME, rows="2500", cols="85")
 
 sheet_output = [df_final.columns.values.tolist()] + df_final.values.tolist()
 target_ws.update(values=sheet_output, range_name='A1', value_input_option='USER_ENTERED')
@@ -676,5 +686,281 @@ try:
                 out_ws.update(values=out_data, range_name='A1')
 except Exception as e:
     print(f" -> Could not build ETF chart: {e}", flush=True)
+
+# ==========================================
+# 11. LIQUID LEADERS ENGINE (RANKING, THEME HEAT & 9/21/50 EMA TREND)
+# ==========================================
+print("\nBuilding NSE Liquid Leaders, Theme Heat & 9/21/50 EMA Trend tabs...", flush=True)
+try:
+    LL_MIN_PRICE = 50.0
+    LL_MIN_ADR = 3.0
+    LL_POOL_SIZE = 100
+
+    market_close_date = close_data.index.max().strftime('%Y-%m-%d') if not close_data.empty else pd.Timestamp.today().strftime('%Y-%m-%d')
+
+    df_ll_base = df_final.copy()
+    df_ll_base['_vol_cr'] = pd.to_numeric(df_ll_base.get('Avg_Rupee_Volume_Crores', 0).astype(str).str.replace(',', '', regex=False), errors='coerce')
+    df_ll_base['_close'] = pd.to_numeric(df_ll_base.get('Close', np.nan), errors='coerce')
+    df_ll_base['_adr'] = pd.to_numeric(df_ll_base.get('ADR %', np.nan), errors='coerce')
+    df_ll_base['_r1d'] = pd.to_numeric(df_ll_base.get('1 Day Return %', np.nan), errors='coerce')
+    df_ll_base['_r1w'] = pd.to_numeric(df_ll_base.get('1 Week Return %', np.nan), errors='coerce')
+    df_ll_base['_r1m'] = pd.to_numeric(df_ll_base.get('1 Month Return %', np.nan), errors='coerce')
+    df_ll_base['_w3m'] = pd.to_numeric(df_ll_base.get('Webster 3M RS', np.nan), errors='coerce')
+    df_ll_base['_c12m'] = pd.to_numeric(df_ll_base.get('Classic 12M RS', np.nan), errors='coerce')
+    df_ll_base['_rs20'] = pd.to_numeric(df_ll_base.get('RS Outperform (20D) %', np.nan), errors='coerce')
+    df_ll_base['_er20'] = pd.to_numeric(df_ll_base.get('Efficiency_20D', np.nan), errors='coerce')
+    df_ll_base['_ema9'] = pd.to_numeric(df_ll_base.get('9 EMA', np.nan), errors='coerce')
+    df_ll_base['_ema21'] = pd.to_numeric(df_ll_base.get('21 EMA', np.nan), errors='coerce')
+    df_ll_base['_ema50'] = pd.to_numeric(df_ll_base.get('50 EMA', np.nan), errors='coerce')
+
+    # Clean Theme label from Industry Group
+    if 'Industry Group' in df_ll_base.columns:
+        df_ll_base['_theme'] = df_ll_base['Industry Group'].astype(str).str.strip()
+    elif 'Industry_Group' in df_ll_base.columns:
+        df_ll_base['_theme'] = df_ll_base['Industry_Group'].astype(str).str.strip()
+    else:
+        df_ll_base['_theme'] = "Unclassified"
+    df_ll_base.loc[df_ll_base['_theme'].isin(['', 'nan', 'None', 'N/A']), '_theme'] = "Unclassified"
+
+    # Top 100 Liquid High-ADR Pool
+    pool_mask = (df_ll_base['_close'] >= LL_MIN_PRICE) & (df_ll_base['_adr'] >= LL_MIN_ADR) & (df_ll_base['_vol_cr'] > 0)
+    df_ll = df_ll_base[pool_mask].sort_values('_vol_cr', ascending=False).head(LL_POOL_SIZE).copy()
+
+    if not df_ll.empty:
+        def pct_0_1(series):
+            n = len(series)
+            if n <= 1:
+                return pd.Series(1.0, index=series.index)
+            return (series.rank(method='average') - 1.0) / (n - 1.0)
+
+        # --- 11A. THEME HEAT (0-100: Turnover /45 + Breadth /25 + Momentum /30) ---
+        theme_rows = []
+        for theme_name, grp in df_ll.groupby('_theme'):
+            cnt = len(grp)
+            adv_cnt = int((grp['_r1w'] > 0).sum())
+            theme_rows.append({
+                'Theme': theme_name,
+                'Stock_Count': cnt,
+                'Total_Vol_Cr': grp['_vol_cr'].sum(),
+                'Ret_1D': grp['_r1d'].mean(),
+                'Ret_5D': grp['_r1w'].mean(),
+                'Ret_20D': grp['_r1m'].mean(),  # Uses 1 Month Return % per preference
+                'Adv_5D_Cnt': adv_cnt,
+                'Adv_5D_Pct': adv_cnt / cnt if cnt > 0 else 0.0,
+                'Tickers': ", ".join(sorted(grp['Symbol'].tolist()))
+            })
+
+        df_themes = pd.DataFrame(theme_rows)
+        df_themes['Turnover_45'] = pct_0_1(df_themes['Total_Vol_Cr']) * 45.0
+        df_themes['Breadth_25'] = pct_0_1(df_themes['Stock_Count']) * 25.0
+        momo_blend = (
+            0.15 * pct_0_1(df_themes['Ret_1D'].fillna(0)) +
+            0.35 * pct_0_1(df_themes['Ret_5D'].fillna(0)) +
+            0.20 * pct_0_1(df_themes['Ret_20D'].fillna(0)) +
+            0.30 * pct_0_1(df_themes['Adv_5D_Pct'].fillna(0))
+        )
+        df_themes['Momentum_30'] = momo_blend * 30.0
+        df_themes['Heat_Raw'] = df_themes['Turnover_45'] + df_themes['Breadth_25'] + df_themes['Momentum_30']
+        df_themes = df_themes.sort_values(['Heat_Raw', 'Momentum_30'], ascending=False).reset_index(drop=True)
+        df_themes['Theme_Rank'] = np.arange(1, len(df_themes) + 1)
+        df_themes['Emerging'] = np.where(
+            (df_themes['Stock_Count'] >= 2) & (df_themes['Momentum_30'] >= 21.0) & (df_themes['Theme_Rank'] > 3),
+            "Yes", ""
+        )
+
+        theme_heat_map = df_themes.set_index('Theme')['Heat_Raw'].to_dict()
+        theme_rank_map = df_themes.set_index('Theme')['Theme_Rank'].to_dict()
+
+        # --- 11B. STOCK FINAL RANKING (0-100: MOMO+RS + EFFICIENCY + LIQUIDITY + BONUS) ---
+        df_ll['MOMO_RS_Raw'] = (
+            0.40 * pct_0_1(df_ll['_w3m'].fillna(0)) +
+            0.30 * pct_0_1(df_ll['_c12m'].fillna(0)) +
+            0.15 * pct_0_1(df_ll['_rs20'].fillna(0)) +
+            0.15 * pct_0_1(df_ll['_r1m'].fillna(0))
+        ) * 25.0
+
+        df_ll['EFFICIENCY_Raw'] = df_ll['_er20'].fillna(0).clip(0.0, 1.0) * 25.0
+
+        log_vol = np.log10(df_ll['_vol_cr'].clip(lower=1.0))
+        lv_min, lv_max = log_vol.min(), log_vol.max()
+        if lv_max > lv_min:
+            df_ll['LIQUIDITY_Raw'] = 1.0 + 23.0 * ((log_vol - lv_min) / (lv_max - lv_min))
+        else:
+            df_ll['LIQUIDITY_Raw'] = 12.5
+
+        df_ll['Theme_Rank'] = df_ll['_theme'].map(theme_rank_map).fillna(len(df_themes)).astype(int)
+        df_ll['BONUS_Raw'] = df_ll['_theme'].map(theme_heat_map).fillna(0.0) * 0.25
+        df_ll['FINAL_Raw'] = df_ll['MOMO_RS_Raw'] + df_ll['EFFICIENCY_Raw'] + df_ll['LIQUIDITY_Raw'] + df_ll['BONUS_Raw']
+
+        df_ll = df_ll.sort_values(['FINAL_Raw', 'MOMO_RS_Raw'], ascending=False).reset_index(drop=True)
+        df_ll['Rank'] = np.arange(1, len(df_ll) + 1)
+
+        # 9 / 21 / 50 EMA Order & Status
+        def classify_ema_9_21_50(row):
+            e9, e21, e50 = row['_ema9'], row['_ema21'], row['_ema50']
+            if pd.isna(e9) or pd.isna(e21) or pd.isna(e50):
+                return "N/A", "Mediocre"
+            pairs = sorted([('9', e9), ('21', e21), ('50', e50)], key=lambda x: x[1], reverse=True)
+            order_str = f"{pairs[0][0]} > {pairs[1][0]} > {pairs[2][0]}"
+            if e9 > e21 > e50:
+                status = "Leading"
+            elif e50 > e21 > e9:
+                status = "Lagging"
+            else:
+                status = "Mediocre"
+            return order_str, status
+
+        ema_res = df_ll.apply(classify_ema_9_21_50, axis=1)
+        df_ll['EMA_Order'] = [x[0] for x in ema_res]
+        df_ll['EMA_Status'] = [x[1] for x in ema_res]
+
+        # 1-Day Rank Delta (preserves existing deltas on same-day reruns)
+        prev_rank_map = {}
+        prev_delta_map = {}
+        prev_as_of = ""
+        try:
+            ll_ws_prev = spreadsheet.worksheet("Liquid_Leaders")
+            prev_recs = ll_ws_prev.get_all_records()
+            if prev_recs:
+                prev_as_of = str(prev_recs[0].get('As_Of_Date', '')).strip()
+                for pr in prev_recs:
+                    psym = str(pr.get('Symbol', '')).strip().upper()
+                    if psym:
+                        try:
+                            prev_rank_map[psym] = int(pr.get('Rank', 0))
+                        except Exception:
+                            pass
+                        prev_delta_map[psym] = str(pr.get('Rank_1D', '—'))
+        except Exception:
+            pass
+
+        rank_1d_list = []
+        for _, row in df_ll.iterrows():
+            sym = row['Symbol']
+            curr_r = int(row['Rank'])
+            if prev_as_of == market_close_date and sym in prev_delta_map:
+                rank_1d_list.append(prev_delta_map[sym])
+            elif prev_rank_map:
+                if sym in prev_rank_map and prev_rank_map[sym] > 0:
+                    diff = prev_rank_map[sym] - curr_r
+                    rank_1d_list.append(f"+{diff}" if diff > 0 else ("0" if diff == 0 else str(diff)))
+                else:
+                    rank_1d_list.append("NEW")
+            else:
+                rank_1d_list.append("—")
+        df_ll['Rank_1D'] = rank_1d_list
+
+        # Format Liquid_Leaders output (includes Stock Detail columns for 1-call WebApp speed)
+        ll_out_df = pd.DataFrame({
+            'Rank': df_ll['Rank'],
+            'Rank_1D': df_ll['Rank_1D'],
+            'Symbol': df_ll['Symbol'],
+            'FINAL': df_ll['FINAL_Raw'].round(2),
+            'MOMO_RS': df_ll['MOMO_RS_Raw'].round(2),
+            'EFFICIENCY': df_ll['EFFICIENCY_Raw'].round(2),
+            'LIQUIDITY': df_ll['LIQUIDITY_Raw'].round(2),
+            'BONUS': df_ll['BONUS_Raw'].round(2),
+            'EMA_Order': df_ll['EMA_Order'],
+            'EMA_Status': df_ll['EMA_Status'],
+            'Theme': df_ll['_theme'],
+            'Theme_Rank': df_ll['Theme_Rank'],
+            'Close': df_ll['_close'].round(2),
+            'ADR_Pct': df_ll['_adr'].round(2),
+            'Avg_Rupee_Vol_Cr': df_ll['_vol_cr'].round(2),
+            'Ret_1D': df_ll['_r1d'].round(2),
+            'Ret_1W': df_ll['_r1w'].round(2),
+            'Ret_1M': df_ll['_r1m'].round(2),
+            'Webster_3M_RS': df_ll['Webster 3M RS'],
+            'Classic_12M_RS': df_ll['Classic 12M RS'],
+            'RS_Off_52W_High': df_ll.get('RS Line % off 52W High', ''),
+            'EMA9_ATR': df_ll.get('9 EMA (ATR)', ''),
+            'EMA21_ATR': df_ll.get('21 EMA (ATR)', ''),
+            'EMA50_ATR': df_ll.get('50 EMA (ATR)', ''),
+            'Curr_Qtr_OPM': df_ll.get('Curr Qtr OPM %', 'N/A'),
+            'OPM_YoY_Chg': df_ll.get('OPM YoY Chg (pp)', 'N/A'),
+            'As_Of_Date': market_close_date
+        }).replace([np.inf, -np.inf], np.nan).fillna("")
+
+        try:
+            ll_ws = spreadsheet.worksheet("Liquid_Leaders")
+            ll_ws.clear()
+        except Exception:
+            ll_ws = spreadsheet.add_worksheet(title="Liquid_Leaders", rows="150", cols="30")
+        ll_ws.update(values=[ll_out_df.columns.values.tolist()] + ll_out_df.values.tolist(), range_name='A1', value_input_option='USER_ENTERED')
+        ll_ws.freeze(rows=1)
+        ll_ws.format('A1:AA1', {'textFormat': {'bold': True, 'foregroundColor': {'red': 1, 'green': 1, 'blue': 1}}, 'backgroundColor': {'red': 0.08, 'green': 0.14, 'blue': 0.24}})
+
+        # Format Liquid_Theme_Heat output
+        th_out_df = pd.DataFrame({
+            'Theme_Rank': df_themes['Theme_Rank'],
+            'Theme': df_themes['Theme'],
+            'Heat_Score': df_themes['Heat_Raw'].round(2),
+            'Turnover_45': df_themes['Turnover_45'].round(2),
+            'Breadth_25': df_themes['Breadth_25'].round(2),
+            'Momentum_30': df_themes['Momentum_30'].round(2),
+            'Stock_Count': df_themes['Stock_Count'],
+            'Ret_1D': df_themes['Ret_1D'].round(2),
+            'Ret_5D': df_themes['Ret_5D'].round(2),
+            'Ret_20D': df_themes['Ret_20D'].round(2),
+            'Adv_5D_Cnt': df_themes['Adv_5D_Cnt'],
+            'Adv_5D_Str': df_themes['Adv_5D_Cnt'].astype(str) + "/" + df_themes['Stock_Count'].astype(str),
+            'Emerging': df_themes['Emerging'],
+            'Tickers': df_themes['Tickers'],
+            'As_Of_Date': market_close_date
+        }).replace([np.inf, -np.inf], np.nan).fillna("")
+
+        try:
+            th_ws = spreadsheet.worksheet("Liquid_Theme_Heat")
+            th_ws.clear()
+        except Exception:
+            th_ws = spreadsheet.add_worksheet(title="Liquid_Theme_Heat", rows="150", cols="18")
+        th_ws.update(values=[th_out_df.columns.values.tolist()] + th_out_df.values.tolist(), range_name='A1', value_input_option='USER_ENTERED')
+        th_ws.freeze(rows=1)
+        th_ws.format('A1:O1', {'textFormat': {'bold': True, 'foregroundColor': {'red': 1, 'green': 1, 'blue': 1}}, 'backgroundColor': {'red': 0.08, 'green': 0.14, 'blue': 0.24}})
+
+        # --- 11C. EMA TIER TREND HISTORY (9/21/50 STACK ACROSS POOL + NIFTY 50) ---
+        pool_tickers = [s + '.NS' for s in df_ll['Symbol'] if (s + '.NS') in close_data.columns]
+        if pool_tickers and len(close_data) > 55:
+            p_close = close_data[pool_tickers].ffill()
+            p_valid = close_data[pool_tickers].notna()
+            p_e9 = p_close.ewm(span=9, adjust=False).mean()
+            p_e21 = p_close.ewm(span=21, adjust=False).mean()
+            p_e50 = p_close.ewm(span=50, adjust=False).mean()
+
+            is_lead = p_valid & (p_e9 > p_e21) & (p_e21 > p_e50)
+            is_lag = p_valid & (p_e50 > p_e21) & (p_e21 > p_e9)
+            is_med = p_valid & (~is_lead) & (~is_lag)
+
+            n_valid = p_valid.sum(axis=1).replace(0, np.nan)
+            lead_cnt = is_lead.sum(axis=1)
+            lag_cnt = is_lag.sum(axis=1)
+            med_cnt = is_med.sum(axis=1)
+
+            nifty_aligned = nifty.reindex(p_close.index).ffill() if nifty is not None else pd.Series(np.nan, index=p_close.index)
+
+            ema_hist_df = pd.DataFrame({
+                'Date': p_close.index.strftime('%Y-%m-%d'),
+                'Universe_N': n_valid.fillna(0).astype(int),
+                'Leading_Pct': ((lead_cnt / n_valid) * 100.0).round(1),
+                'Lagging_Pct': ((lag_cnt / n_valid) * 100.0).round(1),
+                'Mediocre_Pct': ((med_cnt / n_valid) * 100.0).round(1),
+                'Leading_Cnt': lead_cnt.astype(int),
+                'Lagging_Cnt': lag_cnt.astype(int),
+                'Mediocre_Cnt': med_cnt.astype(int),
+                'Nifty_Close': nifty_aligned.round(2)
+            }).iloc[50:].dropna(subset=['Leading_Pct']).replace([np.inf, -np.inf], np.nan).fillna("")
+
+            try:
+                et_ws = spreadsheet.worksheet("EMA_Tier_Trend_History")
+                et_ws.clear()
+            except Exception:
+                et_ws = spreadsheet.add_worksheet(title="EMA_Tier_Trend_History", rows="600", cols="12")
+            et_ws.update(values=[ema_hist_df.columns.values.tolist()] + ema_hist_df.values.tolist(), range_name='A1', value_input_option='USER_ENTERED')
+            et_ws.freeze(rows=1)
+            et_ws.format('A1:I1', {'textFormat': {'bold': True, 'foregroundColor': {'red': 1, 'green': 1, 'blue': 1}}, 'backgroundColor': {'red': 0.08, 'green': 0.14, 'blue': 0.24}})
+
+        print(f" -> Liquid Leaders ({len(ll_out_df)} stocks), Theme Heat ({len(th_out_df)} themes), & EMA Trend tabs updated!", flush=True)
+except Exception as e:
+    print(f" -> Could not build Liquid Leaders tabs: {e}", flush=True)
 
 print("\n✅ Success! Systems completely aligned.", flush=True)
